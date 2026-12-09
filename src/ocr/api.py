@@ -8,8 +8,10 @@ Rodar:
 Exemplo:
     curl -X POST http://localhost:8000/ocr \
          -F "arquivos=@documento.pdf" \
-         -F "arquivos=@foto.jpg" \
-         -F "formato=markdown"
+         -F "arquivos=@foto.jpg"
+
+Cada resultado traz em `texto` um JSON: {"texto": [linhas fora de tabelas],
+"tabelas": [[{coluna: valor}, ...], ...]}.
 """
 
 import json
@@ -28,8 +30,6 @@ from pydantic import BaseModel
 from ocr.orientacao import preparar
 from ocr.tabela import documento_para_dict
 
-Formato = Literal["markdown", "text", "json"]
-
 EXTENSOES = {
     ".pdf",
     ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp",
@@ -38,10 +38,12 @@ EXTENSOES = {
 
 
 @lru_cache
-def obter_parser(formato: Formato):
+def obter_parser():
     from liteparse import LiteParse
 
-    return LiteParse(ocr_backend="ocria-nano", output_format=formato)
+    # O texto final é montado a partir das posições do OCR (ver tabela.py),
+    # então o formato de saída do LiteParse não importa.
+    return LiteParse(ocr_backend="ocria-nano", output_format="text")
 
 
 @asynccontextmanager
@@ -87,10 +89,9 @@ class OcrResponse(BaseModel):
 @app.post("/ocr", response_model=OcrResponse)
 def ocr_arquivos(
     arquivos: Annotated[list[UploadFile], File(description="Um ou mais arquivos")],
-    formato: Annotated[Formato, Form()] = "markdown",
     endireitar: Annotated[bool, Form(description="Corrige páginas digitalizadas de lado ou tortas")] = True,
 ):
-    parser = obter_parser(formato)
+    parser = obter_parser()
     resultados: list[ResultadoArquivo] = []
     t_total = time.perf_counter()
 
@@ -121,13 +122,8 @@ def ocr_arquivos(
                     except Exception as e:  # sem correção, segue com o original
                         correcoes = [f"não foi possível endireitar: {e}"]
                 resultado = parser.parse(str(destino))
-                # No formato JSON o `.text` do LiteParse continua sendo texto puro;
-                # as tabelas são remontadas pelas posições do OCR (ver tabela.py).
-                texto = (
-                    json.dumps(documento_para_dict(resultado), ensure_ascii=False)
-                    if formato == "json"
-                    else resultado.text
-                )
+                # As tabelas são remontadas pelas posições do OCR (ver tabela.py).
+                texto = json.dumps(documento_para_dict(resultado), ensure_ascii=False)
                 resultados.append(
                     ResultadoArquivo(
                         arquivo=nome, status="ok", segundos=round(time.perf_counter() - t0, 2),

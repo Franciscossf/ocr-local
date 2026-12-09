@@ -14,7 +14,8 @@ feita direto pela geometria:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from statistics import median
 
 DIGITO = re.compile(r"\d")
@@ -168,16 +169,163 @@ def nomear_colunas(cabecalho: list[Linha], colunas) -> list[str]:
 class Tabela:
     colunas: list[str]
     linhas: list[list[str]]
+    #: Dados do cabeçalho da página de cada linha (empresa, folha, ...).
+    metas: list[dict[str, str]] = field(default_factory=list)
+    #: Conferência "DE TRANSPORTE + lançamentos = A TRANSPORTAR" de cada página.
+    validacoes: list[dict] = field(default_factory=list)
 
     def registros(self) -> list[dict[str, str]]:
-        return [dict(zip(self.colunas, l)) for l in self.linhas]
+        chaves = [c for c in COLUNAS_META if any(c in m for m in self.metas)]
+        return [
+            {**{c: meta.get(c, "") for c in chaves}, **dict(zip(self.colunas, linha))}
+            for linha, meta in zip(self.linhas, self.metas)
+        ]
 
 
-def extrair_pagina(trechos: list[Trecho]) -> tuple[list[str], list[Tabela]]:
+# ---------- validação da folha ----------
+
+RE_DE_TRANSPORTE = re.compile(r"\bDE\s+TRANSPORTE\b", re.I)
+RE_A_TRANSPORTAR = re.compile(r"\bA\s+TRANSPORTAR\b", re.I)
+
+
+def valor(texto: str) -> Decimal | None:
+    """'1.155,00' -> 1155.00; vazio -> 0; texto que não é número -> None.
+
+    None também para leituras suspeitas do OCR, como '.155,00' (dígito perdido
+    antes do ponto), para que apareçam na validação em vez de somar errado.
+    """
+    t = texto.strip().replace(" ", "")
+    if not t:
+        return Decimal(0)
+    if re.fullmatch(r"-?\d+\.\d{2}", t):  # '0.00': OCR trocou a vírgula por ponto
+        t = t.replace(".", ",")
+    if not re.fullmatch(r"-?\d[\d.]*,\d{2}", t):
+        return None
+    try:
+        return Decimal(t.replace(".", "").replace(",", "."))
+    except InvalidOperation:
+        return None
+
+
+def brl(v: Decimal) -> str:
+    return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def separar_transporte(tabela: Tabela, meta: dict[str, str], pagina: int) -> dict | None:
+    """Tira da tabela as linhas DE TRANSPORTE / A TRANSPORTAR e confere a soma.
+
+    Para cada coluna numérica: DE TRANSPORTE + soma dos lançamentos deve dar
+    A TRANSPORTAR. Se não der, a folha não fechou (valor lido errado ou faltando).
+    """
+    def acha(regex):
+        for i, linha in enumerate(tabela.linhas):
+            if any(regex.search(c) for c in linha):
+                return i
+        return None
+
+    i_ini, i_fim = acha(RE_DE_TRANSPORTE), acha(RE_A_TRANSPORTAR)
+    if i_ini is None and i_fim is None:
+        return None
+    ini = tabela.linhas[i_ini] if i_ini is not None else None
+    fim = tabela.linhas[i_fim] if i_fim is not None else None
+    manter = [k for k in range(len(tabela.linhas)) if k not in (i_ini, i_fim)]
+    tabela.linhas = [tabela.linhas[k] for k in manter]
+    tabela.metas = [tabela.metas[k] for k in manter]
+
+    colunas = []
+    for c, nome in enumerate(tabela.colunas):
+        v_ini = valor(ini[c]) if ini else Decimal(0)
+        v_fim = valor(fim[c]) if fim else None
+        if v_fim is None or v_ini is None or (ini and not ini[c].strip() and not fim[c].strip()):
+            continue  # coluna sem valores de transporte (texto, data...)
+        soma, ilegiveis = Decimal(0), []
+        for linha in tabela.linhas:
+            v = valor(linha[c])
+            if v is None:
+                ilegiveis.append(linha[c])
+            else:
+                soma += v
+        calculado = v_ini + soma
+        dif = v_fim - calculado
+        colunas.append({
+            "coluna": nome,
+            "de_transporte": brl(v_ini),
+            "lancamentos": brl(soma),
+            "calculado": brl(calculado),
+            "a_transportar": brl(v_fim),
+            "diferenca": brl(dif),
+            "fechou": dif == 0 and not ilegiveis,
+            **({"valores_ilegiveis": ilegiveis} if ilegiveis else {}),
+        })
+
+    return {
+        "pagina": pagina,
+        **({"folha": meta["Folha"]} if "Folha" in meta else {}),
+        "fechou": bool(colunas) and all(c["fechou"] for c in colunas),
+        **({"aviso": "linha DE TRANSPORTE não encontrada"} if ini is None else {}),
+        **({"aviso": "linha A TRANSPORTAR não encontrada: sem total para conferir"} if fim is None else {}),
+        "colunas": colunas,
+    }
+
+
+# ---------- cabeçalho da página ----------
+
+COLUNAS_META = ["Empresa", "Livro", "Mês", "Ano", "Folha"]
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro"]
+RE_FOLHA = re.compile(r"\b(?:folha|fls?\.?|p[aá]g(?:ina)?\.?)\s*:?\s*(\d+)", re.I)
+RE_PERIODO = re.compile(
+    r"^(?P<livro>.*?)\s*:?\s*(?P<mes>" + "|".join(MESES).replace("ç", "[çc]") + r")\b(?:\W*de\b)?\W*(?P<ano>(?:19|20)\d{2})?",
+    re.I,
+)
+RE_EMPRESA = re.compile(r"\b(S/?A|S\.A\.?|LTDA|EIRELI|CIA|ME|EPP)\b", re.I)
+RE_LIVRO = re.compile(r"^(LIVRO|DI[AÁ]RIO|RAZ[AÃ]O|BALANCETE|BALAN[CÇ]O)\b.*", re.I)
+
+
+def metadados(linhas: list[str]) -> dict[str, str]:
+    """Empresa, livro, mês, ano e folha a partir das linhas de cabeçalho de uma página.
+
+    Ex.: "CCE DA AMAZONIA S/A  Folha  1504" + "DIARIO GERAL : Janeiro  2001".
+    """
+    meta: dict[str, str] = {}
+    restantes: list[str] = []
+    for linha in linhas:
+        if "Folha" not in meta and (m := RE_FOLHA.search(linha)):
+            meta["Folha"] = m.group(1)
+            linha = (linha[: m.start()] + linha[m.end():]).strip()
+        if "Mês" not in meta and (m := RE_PERIODO.search(linha)):
+            mes = m.group("mes").lower().replace("marco", "março")
+            meta["Mês"] = mes.capitalize()
+            if m.group("ano"):
+                meta["Ano"] = m.group("ano")
+            if livro := m.group("livro").strip(" :-"):
+                meta["Livro"] = livro
+            continue
+        if linha:
+            restantes.append(linha)
+    if "Livro" not in meta:
+        for linha in restantes:
+            if RE_LIVRO.match(linha):
+                meta["Livro"] = linha
+                restantes.remove(linha)
+                break
+
+    # Empresa: de preferência a linha com S/A, LTDA etc.; senão a primeira com letras.
+    candidatas = [l for l in restantes if RE_EMPRESA.search(l)] or [
+        l for l in restantes if len(re.findall(r"[A-Za-zÀ-ÿ]", l)) >= 3
+    ]
+    if candidatas:
+        nome = re.split(r"\s+[·|—–]\s+|\bCNPJ\b|\s{2,}\S*\s*:", candidatas[0])[0]
+        meta["Empresa"] = re.sub(r"^empresa\s*:\s*", "", nome, flags=re.I).strip(" :-·")
+    return meta
+
+
+def extrair_pagina(trechos: list[Trecho], pagina: int = 1) -> tuple[list[str], list[Tabela]]:
     """Retorna (linhas de texto fora de tabelas, tabelas) de uma página."""
     linhas = agrupar_linhas(trechos)
     texto: list[str] = []
     tabelas: list[Tabela] = []
+    meta: dict[str, str] | None = None  # do texto acima da primeira tabela
 
     i = 0
     while i < len(linhas):
@@ -207,7 +355,16 @@ def extrair_pagina(trechos: list[Trecho]) -> tuple[list[str], list[Tabela]]:
             i += 1
             continue
 
-        tabelas.append(Tabela(nomear_colunas(cabecalho, colunas), [distribuir(l, colunas) for l in corpo]))
+        if meta is None:
+            meta = metadados(texto)
+        tabela = Tabela(
+            nomear_colunas(cabecalho, colunas),
+            [distribuir(l, colunas) for l in corpo],
+            [meta] * len(corpo),
+        )
+        if (v := separar_transporte(tabela, meta, pagina)) is not None:
+            tabela.validacoes.append(v)
+        tabelas.append(tabela)
         texto.extend(texto_linha(l) for l in sobra)
         i = k
     return texto, tabelas
@@ -227,11 +384,17 @@ def documento_para_dict(resultado) -> dict:
     texto: list[str] = []
     tabelas: list[Tabela] = []
     for pagina in resultado.pages:
-        t, tabs = extrair_pagina(trechos_da_pagina(pagina))
+        t, tabs = extrair_pagina(trechos_da_pagina(pagina), pagina.page_num)
         texto.extend(t)
         for n, tab in enumerate(tabs):
             if n == 0 and tabelas and tabelas[-1].colunas == tab.colunas:
                 tabelas[-1].linhas.extend(tab.linhas)
+                tabelas[-1].metas.extend(tab.metas)
+                tabelas[-1].validacoes.extend(tab.validacoes)
             else:
                 tabelas.append(tab)
-    return {"texto": texto, "tabelas": [t.registros() for t in tabelas]}
+    out = {"texto": texto, "tabelas": [t.registros() for t in tabelas]}
+    validacao = [v for t in tabelas for v in t.validacoes]
+    if validacao:
+        out["validacao"] = validacao
+    return out
