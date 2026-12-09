@@ -443,7 +443,8 @@ function desenharVisor() {
     v.append(el("div", { className: "metricas" },
       metrica("Caracteres", fmtN(r.chars)), metrica("Palavras", fmtN(r.palavras)),
       metrica("Linhas", fmtN(linhas)), metrica("Tempo", r.segundos + "s"),
-      metrica("Formato", estado.formato)));
+      metrica("Formato", estado.formato),
+      r.correcoes?.length ? metrica("Rotação", r.correcoes.join(", ")) : ""));
   }
 
   const c = el("div", { className: "conteudo" });

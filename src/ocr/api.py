@@ -25,6 +25,7 @@ from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from ocr.orientacao import preparar
 from ocr.tabela import documento_para_dict
 
 Formato = Literal["markdown", "text", "json"]
@@ -70,6 +71,8 @@ class ResultadoArquivo(BaseModel):
     segundos: float
     texto: str | None = None
     erro: str | None = None
+    #: Rotações aplicadas antes do OCR, ex.: ["pág. 1: -90.0°"].
+    correcoes: list[str] = []
 
 
 class OcrResponse(BaseModel):
@@ -85,6 +88,7 @@ class OcrResponse(BaseModel):
 def ocr_arquivos(
     arquivos: Annotated[list[UploadFile], File(description="Um ou mais arquivos")],
     formato: Annotated[Formato, Form()] = "markdown",
+    endireitar: Annotated[bool, Form(description="Corrige páginas digitalizadas de lado ou tortas")] = True,
 ):
     parser = obter_parser(formato)
     resultados: list[ResultadoArquivo] = []
@@ -109,6 +113,13 @@ def ocr_arquivos(
                 shutil.copyfileobj(up.file, f)
 
             try:
+                correcoes = []
+                if endireitar:
+                    try:
+                        preparado = preparar(destino, Path(tmp))
+                        destino, correcoes = preparado.caminho, [str(c) for c in preparado.correcoes]
+                    except Exception as e:  # sem correção, segue com o original
+                        correcoes = [f"não foi possível endireitar: {e}"]
                 resultado = parser.parse(str(destino))
                 # No formato JSON o `.text` do LiteParse continua sendo texto puro;
                 # as tabelas são remontadas pelas posições do OCR (ver tabela.py).
@@ -118,7 +129,10 @@ def ocr_arquivos(
                     else resultado.text
                 )
                 resultados.append(
-                    ResultadoArquivo(arquivo=nome, status="ok", segundos=round(time.perf_counter() - t0, 2), texto=texto)
+                    ResultadoArquivo(
+                        arquivo=nome, status="ok", segundos=round(time.perf_counter() - t0, 2),
+                        texto=texto, correcoes=correcoes,
+                    )
                 )
             except Exception as e:
                 resultados.append(
