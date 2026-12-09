@@ -12,6 +12,7 @@ Exemplo:
          -F "formato=markdown"
 """
 
+import json
 import shutil
 import tempfile
 import time
@@ -23,6 +24,8 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+
+from ocr.tabela import documento_para_dict
 
 Formato = Literal["markdown", "text", "json"]
 
@@ -44,7 +47,10 @@ def obter_parser(formato: Formato):
 async def lifespan(app: FastAPI):
     from liteparse import models
 
-    models.pull("ocria-nano")  # baixa os modelos só na primeira vez
+    # Baixa só se faltar: o pull sempre rebaixa tudo e, com --reload, downloads
+    # interrompidos deixam a pasta do modelo incompleta.
+    if not any(m.name == "ocria-nano" and m.complete for m in models.list()):
+        models.pull("ocria-nano")
     yield
 
 
@@ -103,7 +109,14 @@ def ocr_arquivos(
                 shutil.copyfileobj(up.file, f)
 
             try:
-                texto = parser.parse(str(destino)).text
+                resultado = parser.parse(str(destino))
+                # No formato JSON o `.text` do LiteParse continua sendo texto puro;
+                # as tabelas são remontadas pelas posições do OCR (ver tabela.py).
+                texto = (
+                    json.dumps(documento_para_dict(resultado), ensure_ascii=False)
+                    if formato == "json"
+                    else resultado.text
+                )
                 resultados.append(
                     ResultadoArquivo(arquivo=nome, status="ok", segundos=round(time.perf_counter() - t0, 2), texto=texto)
                 )

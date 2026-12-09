@@ -154,6 +154,17 @@
   .json { font: 13px/1.6 var(--mono); white-space: pre-wrap; word-break: break-word; margin: 0; }
   .json .k { color: var(--accent); } .json .s { color: var(--ok); }
   .json .n { color: var(--warn); } .json .b { color: var(--err); }
+  .md .json-n { color: var(--warn); font-family: var(--mono); font-size: .88em; }
+  .md .json-b { color: var(--err); font-family: var(--mono); font-size: .88em; }
+  .md .json-vazio { color: var(--muted); font-family: var(--mono); font-size: .88em; }
+  .md .json-idx { color: var(--muted); width: 1%; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .md table.json-kv > tbody > tr > th { width: 1%; background: var(--soft); vertical-align: top; }
+  .md .json-txt { margin: 0 0 .3em; color: var(--muted); }
+  .md .json-txt:last-of-type { margin-bottom: 1em; }
+  .md .json-ninho > summary { cursor: pointer; color: var(--muted); font-size: .85em; user-select: none; }
+  .md .json-ninho[open] > summary { margin-bottom: 6px; }
+  .md .json-ninho .tabela { margin: 0; }
+  .md td .tabela table { font-size: .85rem; }
 
   @media (max-width: 900px) {
     form.card { grid-template-columns: 1fr 1fr; }
@@ -441,17 +452,18 @@ function desenharVisor() {
   } else if (r.sit === "vazio") {
     c.append(el("div", { className: "vazio-visor" }, "Nenhum texto foi extraído deste arquivo."));
   } else if (estado.modo === "bruto") {
-    const pre = el("pre", { className: "bruto" });
-    pre.innerHTML = r.texto.split("\n").map((l) => `<span class="l">${destacar(esc(l)) || " "}</span>`).join("");
+    const pre = el("pre", { className: "bruto" + (estado.formato === "json" ? " json" : "") });
+    const bruto = estado.formato === "json" ? jsonColorido(r.texto) : esc(r.texto);
+    pre.innerHTML = bruto.split("\n").map((l) => `<span class="l">${destacar(l) || " "}</span>`).join("");
     c.append(pre);
   } else if (estado.formato === "markdown") {
     const div = el("div", { className: "md" });
     div.innerHTML = destacar(markdown(r.texto));
     c.append(div);
   } else if (estado.formato === "json") {
-    const pre = el("pre", { className: "json" });
-    pre.innerHTML = destacar(jsonColorido(r.texto));
-    c.append(pre);
+    const div = el("div", { className: "md" });
+    div.innerHTML = destacar(jsonTabela(r.texto));
+    c.append(div);
   } else {
     const div = el("div", { className: "md" });
     div.innerHTML = r.texto.split(/\n{2,}/).map((p) => `<p>${destacar(esc(p)).replace(/\n/g, "<br>")}</p>`).join("");
@@ -519,6 +531,56 @@ function jsonColorido(texto) {
       if (lit) return `<span class="b">${m}</span>`;
       return `<span class="n">${m}</span>`;
     });
+}
+
+/* JSON em tabelas: lista de objetos vira tabela com uma coluna por chave;
+   objeto vira tabela chave/valor; valores aninhados ficam recolhíveis. */
+function jsonTabela(texto) {
+  let dados;
+  try { dados = JSON.parse(texto); } catch { return `<pre>${esc(texto)}</pre>`; }
+  // Saída da API: { texto: [linhas fora de tabela], tabelas: [[{coluna: valor}]] }
+  if (dados && Array.isArray(dados.tabelas)) {
+    const linhas = (dados.texto || []).map((l) => `<p class="json-txt">${esc(l)}</p>`).join("");
+    const tabs = dados.tabelas.map((t) => t.length ? jsonLista(t, 0) : "").join("");
+    return linhas + (tabs || `<p class="json-vazio">Nenhuma tabela encontrada.</p>`);
+  }
+  return jsonValor(dados, 0);
+}
+
+function jsonValor(v, nivel) {
+  if (v === null || typeof v !== "object") return jsonEscalar(v);
+  const n = Array.isArray(v) ? v.length : Object.keys(v).length;
+  if (!n) return `<span class="json-vazio">${Array.isArray(v) ? "[ ]" : "{ }"}</span>`;
+  const tabela = Array.isArray(v) ? jsonLista(v, nivel) : jsonObjeto(v, nivel);
+  if (nivel === 0) return tabela;
+  const rotulo = Array.isArray(v) ? `${n} ${n === 1 ? "item" : "itens"}` : `${n} ${n === 1 ? "campo" : "campos"}`;
+  return `<details class="json-ninho" open><summary>${rotulo}</summary>${tabela}</details>`;
+}
+
+function jsonEscalar(v) {
+  if (v === null) return `<span class="json-b">null</span>`;
+  if (typeof v === "boolean") return `<span class="json-b">${v}</span>`;
+  if (typeof v === "number") return `<span class="json-n">${v}</span>`;
+  return esc(String(v)).replace(/\n/g, "<br>");
+}
+
+function jsonObjeto(o, nivel) {
+  const linhas = Object.entries(o).map(([k, v]) =>
+    `<tr><th>${esc(k)}</th><td>${jsonValor(v, nivel + 1)}</td></tr>`).join("");
+  return `<div class="tabela"><table class="json-kv"><tbody>${linhas}</tbody></table></div>`;
+}
+
+function jsonLista(a, nivel) {
+  const objetos = a.every((x) => x && typeof x === "object" && !Array.isArray(x));
+  if (!objetos) {
+    const linhas = a.map((v, i) => `<tr><th class="json-idx">${i}</th><td>${jsonValor(v, nivel + 1)}</td></tr>`).join("");
+    return `<div class="tabela"><table class="json-kv"><tbody>${linhas}</tbody></table></div>`;
+  }
+  const cols = [...new Set(a.flatMap(Object.keys))];
+  const cab = `<tr><th class="json-idx">#</th>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>`;
+  const corpo = a.map((o, i) => `<tr><td class="json-idx">${i}</td>${
+    cols.map((c) => `<td>${c in o ? jsonValor(o[c], nivel + 1) : ""}</td>`).join("")}</tr>`).join("");
+  return `<div class="tabela"><table><thead>${cab}</thead><tbody>${corpo}</tbody></table></div>`;
 }
 
 /* Renderizador simples de Markdown (sem dependências): títulos, parágrafos,
