@@ -1,5 +1,5 @@
 """
-API HTTP para rodar o OCR (OCRia-nano-1 via LiteParse) em arquivos enviados.
+API HTTP para rodar o OCR (OCRia-nano via LiteParse) em arquivos enviados.
 
 Rodar:
     uv run ocr
@@ -8,27 +8,27 @@ Rodar:
 Exemplo:
     curl -X POST http://localhost:8000/ocr \
          -F "arquivos=@documento.pdf" \
-         -F "arquivos=@foto.jpg"
+         -F "arquivos=@foto.jpg" \
+         -F "versao=1.5.0"
+
+`GET /modelos` lista as versões do OCRia-nano e quais estão instaladas.
 
 Cada resultado traz em `texto` um JSON: {"texto": [linhas fora de tabelas],
 "tabelas": [[{coluna: valor}, ...], ...]}.
 """
 
-import json
 import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from ocr.orientacao import preparar
-from ocr.tabela import documento_para_dict
+from ocr import motor
 
 EXTENSOES = {
     ".pdf",
@@ -37,24 +37,18 @@ EXTENSOES = {
 }
 
 
-@lru_cache
-def obter_parser():
-    from liteparse import LiteParse
-
-    # O texto final é montado a partir das posições do OCR (ver tabela.py),
-    # então o formato de saída do LiteParse não importa.
-    return LiteParse(ocr_backend="ocria-nano", output_format="text")
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from liteparse import models
 
-    # Baixa só se faltar: o pull sempre rebaixa tudo e, com --reload, downloads
-    # interrompidos deixam a pasta do modelo incompleta.
-    if not any(m.name == "ocria-nano" and m.complete for m in models.list()):
-        models.pull("ocria-nano")
+    # Baixa a versão padrão só se faltar (ou for outra): o pull sempre rebaixa
+    # tudo e, com --reload, downloads interrompidos deixam a pasta incompleta.
+    if not any(
+        m.name == motor.MODELO and m.version == motor.PADRAO and m.complete for m in models.list()
+    ):
+        models.pull(f"{motor.MODELO}@{motor.PADRAO}")
     yield
+    motor.encerrar()
 
 
 app = FastAPI(title="OCR", lifespan=lifespan)
@@ -65,6 +59,17 @@ PAGINA = Path(__file__).parent / "static" / "index.html"
 @app.get("/", include_in_schema=False)
 def pagina():
     return FileResponse(PAGINA)
+
+
+class Modelo(BaseModel):
+    versao: str
+    instalada: bool
+    padrao: bool
+
+
+@app.get("/modelos", response_model=list[Modelo])
+def modelos():
+    return [Modelo(versao=v, instalada=motor.instalada(v), padrao=v == motor.PADRAO) for v in motor.VERSOES]
 
 
 class ResultadoArquivo(BaseModel):
@@ -82,6 +87,8 @@ class OcrResponse(BaseModel):
     ok: int
     erros: int
     segundos: float
+    #: Versão do OCRia-nano usada.
+    versao: str
     resultados: list[ResultadoArquivo]
 
 
@@ -90,8 +97,12 @@ class OcrResponse(BaseModel):
 def ocr_arquivos(
     arquivos: Annotated[list[UploadFile], File(description="Um ou mais arquivos")],
     endireitar: Annotated[bool, Form(description="Corrige páginas digitalizadas de lado ou tortas")] = True,
+    versao: Annotated[str, Form(description="Versão do OCRia-nano (ver GET /modelos)")] = motor.PADRAO,
 ):
-    parser = obter_parser()
+    if versao not in motor.VERSOES:
+        raise HTTPException(422, f"Versão desconhecida: {versao}. Disponíveis: {', '.join(motor.VERSOES)}")
+    if not motor.instalada(versao):
+        raise HTTPException(422, f"O OCRia-nano {versao} não está instalado (veja o README).")
     resultados: list[ResultadoArquivo] = []
     t_total = time.perf_counter()
 
@@ -114,20 +125,11 @@ def ocr_arquivos(
                 shutil.copyfileobj(up.file, f)
 
             try:
-                correcoes = []
-                if endireitar:
-                    try:
-                        preparado = preparar(destino, Path(tmp))
-                        destino, correcoes = preparado.caminho, [str(c) for c in preparado.correcoes]
-                    except Exception as e:  # sem correção, segue com o original
-                        correcoes = [f"não foi possível endireitar: {e}"]
-                resultado = parser.parse(str(destino))
-                # As tabelas são remontadas pelas posições do OCR (ver tabela.py).
-                texto = json.dumps(documento_para_dict(resultado), ensure_ascii=False)
+                saida = motor.processar(versao, destino, Path(tmp), endireitar)
                 resultados.append(
                     ResultadoArquivo(
                         arquivo=nome, status="ok", segundos=round(time.perf_counter() - t0, 2),
-                        texto=texto, correcoes=correcoes,
+                        texto=saida.texto, correcoes=saida.correcoes,
                     )
                 )
             except Exception as e:
@@ -141,6 +143,7 @@ def ocr_arquivos(
         ok=ok,
         erros=len(resultados) - ok,
         segundos=round(time.perf_counter() - t_total, 2),
+        versao=versao,
         resultados=resultados,
     )
 

@@ -32,7 +32,11 @@
 
   /* Formulário */
   form.card { padding: 18px 20px; display: grid; gap: 14px;
-    grid-template-columns: 1fr auto; align-items: end; }
+    grid-template-columns: 1fr auto auto; align-items: end; }
+  form.card .modelo { grid-column: 2; }
+  form.card .modelo label { margin-bottom: 4px; }
+  form.card .modelo select { width: auto; padding: 8px 10px; }
+  form.card .primary { grid-column: 3; }
   .drop { grid-column: 1 / -1; border: 2px dashed var(--border); border-radius: 10px; padding: 28px 16px;
     text-align: center; cursor: pointer; background: var(--soft); transition: border-color .15s, background .15s; }
   .drop:hover, .drop.sobre { border-color: var(--accent); background: var(--accent-soft); }
@@ -198,6 +202,8 @@
   @media (max-width: 900px) {
     form.card { grid-template-columns: 1fr 1fr; }
     form.card .limpar { grid-column: 1 / -1; }
+    form.card .modelo { grid-column: 1; }
+    form.card .primary { grid-column: 2; }
     .resumo { grid-template-columns: repeat(2, 1fr); }
     .painel { grid-template-columns: 1fr; }
     .lista { position: static; max-height: 300px; }
@@ -219,6 +225,10 @@
     </label>
     <div class="anexos" id="anexos"></div>
     <button type="button" class="limpar" id="limpar" hidden>Remover todos</button>
+    <div class="modelo">
+      <label for="versao">Versão do OCRia-nano</label>
+      <select id="versao"><option value="">carregando…</option></select>
+    </div>
     <button class="primary" id="enviar" type="submit" disabled>Executar OCR</button>
   </form>
 
@@ -284,6 +294,31 @@ drop.addEventListener("drop", (e) => adicionar(e.dataTransfer.files));
 window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => e.preventDefault());
 
+/* ---------- Versão do modelo ---------- */
+const CHAVE_VERSAO = "ocr.versao";
+async function carregarVersoes() {
+  const sel = $("versao");
+  try {
+    const r = await fetch("/modelos");
+    if (!r.ok) throw new Error();
+    const lista = await r.json();
+    sel.innerHTML = "";
+    for (const m of lista) {
+      const rot = m.versao + (m.padrao ? " (padrão)" : "") + (m.instalada ? "" : " — não instalada");
+      sel.append(el("option", { value: m.versao, disabled: !m.instalada }, rot));
+    }
+    // Lembra a última versão escolhida, se ainda estiver instalada.
+    const salva = localStorage.getItem(CHAVE_VERSAO);
+    const ok = (v) => lista.some((m) => m.versao === v && m.instalada);
+    sel.value = ok(salva) ? salva : (lista.find((m) => m.padrao)?.versao || "");
+  } catch {
+    // Sem a lista, a API usa a versão padrão.
+    sel.innerHTML = '<option value="">padrão</option>';
+  }
+}
+$("versao").addEventListener("change", (e) => localStorage.setItem(CHAVE_VERSAO, e.target.value));
+carregarVersoes();
+
 /* ---------- Requisição ---------- */
 $("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -291,6 +326,7 @@ $("form").addEventListener("submit", async (ev) => {
   if (temEdicoes() && !confirm("Há correções não baixadas. Executar o OCR de novo vai descartá-las. Continuar?")) return;
   const corpo = new FormData();
   anexos.forEach((f) => corpo.append("arquivos", f, f.name));
+  if ($("versao").value) corpo.append("versao", $("versao").value);
 
   $("enviar").disabled = true;
   $("resumo").hidden = true;
@@ -365,7 +401,7 @@ function desenharResumo() {
     <div class="card stat ok"><div class="v">${fmtN(folhas.length - abertas)}</div><div class="k">folhas que fecham</div></div>
     <div class="card stat erro"><div class="v">${fmtN(abertas)}</div><div class="k">folhas que não fecham</div></div>
     <div class="card stat ${erros ? "erro" : ""}"><div class="v">${fmtN(erros)}</div>
-      <div class="k">com erro · ${estado.dados.segundos.toFixed(1)}s no total</div></div>`;
+      <div class="k">com erro · ${estado.dados.segundos.toFixed(1)}s no total${estado.dados.versao ? ` · OCRia-nano ${estado.dados.versao}` : ""}</div></div>`;
 }
 
 function visiveis() {
